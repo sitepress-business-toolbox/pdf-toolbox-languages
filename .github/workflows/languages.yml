@@ -1,0 +1,214 @@
+# The files for "Translate the text" and "Read aloud in another language" of PDF ToolBox.
+#
+# They are the translation models of Mozilla, which Firefox uses too, under the Mozilla Public License 2.0:
+# https://github.com/mozilla/translations
+#
+# What to do: Actions > Languages for translation > Run workflow. It takes up to an hour and keeps the files in the release
+# "languages" of this repository. Run it again when you want the newest models. This repository needs nothing else: no key,
+# and no source code.
+name: Languages for translation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: languages-for-translation
+
+jobs:
+  languages:
+    name: Fetch and keep
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Make the tools
+        run: |
+          cat > zip.mjs <<'END_OF_FILE'
+          import { deflateRawSync } from 'node:zlib';
+
+          const DAY = 0x21; // 1 January 1980: the same files give the same ZIP on every day.
+          const TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
+          	let c = n;
+          	for (let bit = 0; bit < 8; bit++) {
+          		c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+          	}
+          	return c;
+          });
+
+          function crc32(bytes) {
+          	let c = 0xffffffff;
+          	for (const byte of bytes) {
+          		c = TABLE[(c ^ byte) & 255] ^ (c >>> 8);
+          	}
+          	return (c ^ 0xffffffff) >>> 0;
+          }
+
+          /** A small ZIP file. @param {Array<[string, Buffer]>} files */
+          export function zip(files) {
+          	const [parts, list] = [[], []];
+          	let at = 0;
+          	for (const [name, bytes] of files) {
+          		const packed = deflateRawSync(bytes, { level: 9 });
+          		const facts = Buffer.alloc(26);
+          		facts.writeUInt16LE(20, 0);
+          		facts.writeUInt16LE(0x800, 2); // Names are UTF-8.
+          		facts.writeUInt16LE(8, 4);
+          		facts.writeUInt16LE(DAY, 8);
+          		facts.writeUInt32LE(crc32(bytes), 10);
+          		facts.writeUInt32LE(packed.length, 14);
+          		facts.writeUInt32LE(bytes.length, 18);
+          		facts.writeUInt16LE(Buffer.byteLength(name), 22);
+          		const place = Buffer.alloc(14);
+          		place.writeUInt32LE(at, 10);
+          		const title = Buffer.from(name);
+          		parts.push(Buffer.from('PK\x03\x04', 'latin1'), facts, title, packed);
+          		list.push(Buffer.from('PK\x01\x02\x14\x00', 'latin1'), facts, place, title);
+          		at += 4 + facts.length + title.length + packed.length;
+          	}
+          	const index = Buffer.concat(list);
+          	const end = Buffer.alloc(22);
+          	end.write('PK\x05\x06', 0, 'latin1');
+          	end.writeUInt16LE(files.length, 8);
+          	end.writeUInt16LE(files.length, 10);
+          	end.writeUInt32LE(index.length, 12);
+          	end.writeUInt32LE(at, 16);
+          	return Buffer.concat([...parts, index, end]);
+          }
+          END_OF_FILE
+          cat > pack.mjs <<'END_OF_FILE'
+          /**
+           * Makes the files for "Read aloud in another language" from the translation models of Mozilla, which Firefox uses too.
+           * The workflow "Languages for translation" runs it and keeps the files in the release "languages".
+           *
+           *   node packaging/languages/pack.mjs --to files               all languages
+           *   node packaging/languages/pack.mjs --to files --only en-hi  only some, for a trial
+           *   node packaging/languages/pack.mjs --list                   only say what there is
+           *
+           * Each pair becomes one file, language-en-hi.zip, with the model, its words and the text of the license. The same models
+           * always give the same file, so its SHA-256 only changes with a newer model. list.json names all of them.
+           */
+          import { createHash } from 'node:crypto';
+          import { mkdir, writeFile } from 'node:fs/promises';
+          import path from 'node:path';
+          import { zip } from './zip.mjs';
+
+          const SERVER = 'https://firefox.settings.services.mozilla.com/v1/';
+          const NAMES = { zh: 'zh-Hans', no: 'nb' };
+          const CODE = /^[a-z]{2}(-Han[st])?$/;
+          const TRIES = 4;
+
+          const option = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : '');
+          const to = path.resolve(option('--to') || 'files');
+          const only = option('--only').split(',').filter(Boolean);
+          const sum = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+          async function get(url) {
+          	for (let go = 1; ; go++) {
+          		try {
+          			const answer = await fetch(url);
+          			if (!answer.ok) {
+          				throw new Error(`${answer.status} from ${url}`);
+          			}
+          			return Buffer.from(await answer.arrayBuffer());
+          		} catch (error) {
+          			if (go === TRIES) {
+          				throw error;
+          			}
+          			await new Promise((done) => setTimeout(done, go * 5000));
+          		}
+          	}
+          }
+
+          const json = async (url) => JSON.parse(await get(url));
+
+          /** The files of a pair in its newest version that is whole and meant for everybody. */
+          function newest(records) {
+          	const versions = [...new Set(records.map((one) => one.version))].sort((a, b) => parseFloat(b) - parseFloat(a) || (a < b ? 1 : -1));
+          	for (const version of versions) {
+          		const files = records.filter((one) => one.version === version && one.fileType !== 'qualityModel' && !one.name.startsWith('quality'));
+          		const has = (start) => files.some((one) => one.name.startsWith(start));
+          		if (has('model.') && has('lex.') && (has('vocab.') || (has('srcvocab.') && has('trgvocab.')))) {
+          			return { version, files };
+          		}
+          	}
+          	return null;
+          }
+
+          const NOTICE = (pair, version) => `Translation model ${pair}, version ${version}
+
+          Made by the project Firefox Translations of Mozilla: https://github.com/mozilla/translations
+          It is used here as it is, under the Mozilla Public License 2.0: https://mozilla.org/MPL/2.0/
+          `;
+
+          const base = (await json(SERVER)).capabilities.attachments.base_url;
+          const { data } = await json(`${SERVER}buckets/main/collections/translations-models/records`);
+          const pairs = new Map();
+          for (const record of data.filter((one) => !(one.filter_expression || '').includes('nightly'))) {
+          	const [from, into] = [record.fromLang, record.toLang].map((code) => NAMES[code] || code);
+          	const pair = `${from}-${into}`;
+          	if (CODE.test(from) && CODE.test(into) && (from === 'en' || into === 'en') && (!only.length || only.includes(pair))) {
+          		pairs.set(pair, [...(pairs.get(pair) || []), record]);
+          	}
+          }
+
+          if (process.argv.includes('--list')) {
+          	for (const pair of [...pairs.keys()].sort()) {
+          		const found = newest(pairs.get(pair));
+          		console.log(pair, found ? `${found.version} ${found.files.reduce((all, one) => all + one.attachment.size, 0)}` : 'not whole');
+          	}
+          	process.exit(0);
+          }
+
+          await mkdir(to, { recursive: true });
+          const list = [];
+          for (const pair of [...pairs.keys()].sort()) {
+          	const found = newest(pairs.get(pair));
+          	if (!found) {
+          		console.log(`${pair}: not whole, left out`);
+          		continue;
+          	}
+          	const inside = [];
+          	for (const one of found.files.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+          		const bytes = await get(base + one.attachment.location);
+          		if (sum(bytes) !== one.attachment.hash) {
+          			throw new Error(`${one.name} did not arrive as Mozilla sent it.`);
+          		}
+          		inside.push([one.name, bytes]);
+          	}
+          	const file = zip([...inside, ['LICENSE.txt', Buffer.from(NOTICE(pair, found.version))]]);
+          	await writeFile(path.join(to, `language-${pair}.zip`), file);
+          	list.push({ pair, size: file.length, sum: sum(file) });
+          	console.log(`${pair}: version ${found.version}, ${(file.length / 1048576).toFixed(1)} MB`);
+          }
+          if (!list.length) {
+          	throw new Error('Mozilla gave no models.');
+          }
+          await writeFile(path.join(to, 'list.json'), JSON.stringify({ languages: list }, null, '\t') + '\n');
+          console.log(`${list.length} files, ${(list.reduce((all, one) => all + one.size, 0) / 1048576 / 1024).toFixed(1)} GB`);
+          END_OF_FILE
+      - name: Fetch them from Mozilla, and compare each with its SHA-256
+        run: node pack.mjs --to files
+      - name: Keep them in the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view languages > /dev/null 2>&1; then
+            echo "Files for translation in PDF ToolBox. They are models of [Firefox Translations](https://github.com/mozilla/translations) of Mozilla, under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/)." > notes.md
+            gh release create languages --target "$GITHUB_SHA" --title "Languages for translation" --notes-file notes.md
+          fi
+          id="$(gh api "repos/$GH_REPO/releases/tags/languages" --jq .id)"
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[] | select(.state == "uploaded") | "\(.digest)  \(.name)"' | sed 's/^sha256://' > there
+          new=0
+          for file in files/*.zip; do
+            if ! grep -qxF "$(sha256sum "$file" | cut -d ' ' -f 1)  $(basename "$file")" there; then
+              gh release upload languages "$file" --clobber
+              new=$((new + 1))
+            fi
+          done
+          # The list goes last: it only names files that are there.
+          gh release upload languages files/list.json --clobber
+          { echo "### Languages for translation"; echo; echo "$(find files -name '*.zip' | wc -l) files, $new of them new or changed. Next: open **PDF ToolBox > Languages** in your shop and press **Check**."; } >> "$GITHUB_STEP_SUMMARY"
